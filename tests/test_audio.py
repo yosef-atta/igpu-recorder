@@ -20,6 +20,7 @@ from igpu_recorder.audio import (
     AudioMode,
     SegmentAudioRecorder,
     _is_float_wave_format,
+    compute_software_volume_gain,
     convert_wasapi_packet_to_s16_stereo,
     probe_audio_devices,
 )
@@ -139,6 +140,69 @@ class TestPcmConversion:
         buf = ctypes.create_string_buffer(real_win_bytes, 40)
         pwfx = ctypes.cast(buf, ctypes.POINTER(_WAVEFORMATEX))
         assert _is_float_wave_format(pwfx) is True
+
+    def test_software_volume_gain_compensation_math(self) -> None:
+        # Hardware volume devices already tap loopback pre-volume -> gain must stay 1.0
+        assert (
+            compute_software_volume_gain(
+                has_hardware_volume=True,
+                is_muted=False,
+                master_volume_db=-24.0,
+                master_volume_scalar=0.20,
+            )
+            == 1.0
+        )
+        # Muted or ~0% volume -> gain stays 1.0 (never amplify silence/noise floor)
+        assert (
+            compute_software_volume_gain(
+                has_hardware_volume=False,
+                is_muted=True,
+                master_volume_db=-24.0,
+                master_volume_scalar=0.20,
+            )
+            == 1.0
+        )
+        assert (
+            compute_software_volume_gain(
+                has_hardware_volume=False,
+                is_muted=False,
+                master_volume_db=-96.0,
+                master_volume_scalar=0.0,
+            )
+            == 1.0
+        )
+        # Software volume at -21.61 dB (24% on HDMI monitor) -> ~12.04x inverse gain
+        gain = compute_software_volume_gain(
+            has_hardware_volume=False,
+            is_muted=False,
+            master_volume_db=-21.61,
+            master_volume_scalar=0.24,
+        )
+        assert abs(gain - (10.0 ** (21.61 / 20.0))) < 1e-4
+
+        # Extreme low volume is capped at +48 dB (~251.19x)
+        capped = compute_software_volume_gain(
+            has_hardware_volume=False,
+            is_muted=False,
+            master_volume_db=-80.0,
+            master_volume_scalar=0.02,
+        )
+        assert abs(capped - (10.0 ** (48.0 / 20.0))) < 1e-3
+
+    def test_float32_gain_restores_attenuated_signal_and_clamps_safely(self) -> None:
+        # Simulate signal attenuated by -20 dB (0.1x) restored by 10.0x gain
+        raw = array.array("f", [0.05, -0.05, 0.2, -0.2, float("nan"), 0.0]).tobytes()
+        pcm = convert_wasapi_packet_to_s16_stereo(
+            raw, 3, channels=2, bits_per_sample=32, is_float=True, gain=10.0
+        )
+        out = array.array("h")
+        out.frombytes(pcm)
+        assert out[0] == 16383
+        assert out[1] == -16383
+        assert out[2] == 32767  # safely clamped
+        assert out[3] == -32768  # safely clamped
+        assert out[4] == 0  # NaN -> 0
+        assert out[5] == 0
 
 
 class TestFinalizerWithAudio:

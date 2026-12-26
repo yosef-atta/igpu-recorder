@@ -240,6 +240,8 @@ class MainWindow:
         # Detected Windows WASAPI device hint line
         audio_info = probe_audio_devices()
         sys_txt = audio_info.system_device_name or "Not found"
+        if audio_info.has_system_audio and audio_info.system_uses_software_volume:
+            sys_txt = f"{sys_txt} [Auto-Vol]"
         mic_txt = audio_info.microphone_device_name or "None"
         self._audio_device_label = ttk.Label(
             settings_group,

@@ -21,6 +21,7 @@ import contextlib
 import ctypes
 import ctypes.wintypes as wt
 import enum
+import math
 import sys
 import threading
 import time
@@ -48,6 +49,13 @@ VT_LPWSTR = 31
 AUDCLNT_SHAREMODE_SHARED = 0
 AUDCLNT_STREAMFLAGS_LOOPBACK = 0x00020000
 AUDCLNT_BUFFERFLAGS_SILENT = 0x00000002
+
+# IAudioEndpointVolume::QueryHardwareSupport flags
+ENDPOINT_HARDWARE_SUPPORT_VOLUME = 0x00000001
+
+# Cap automatic software master-volume compensation at +48 dB (~251x, down to ~3% slider)
+# so tiny driver dither/noise near 1% volume is never amplified excessively.
+MAX_SOFTWARE_VOLUME_COMPENSATION_DB = 48.0
 
 WAVE_FORMAT_PCM = 1
 WAVE_FORMAT_IEEE_FLOAT = 3
@@ -87,6 +95,7 @@ class AudioDeviceSummary:
     system_device_name: str | None
     has_microphone: bool
     microphone_device_name: str | None
+    system_uses_software_volume: bool = False
 
 
 class _GUID(ctypes.Structure):
@@ -168,6 +177,7 @@ _IID_IMMDEVICE_ENUMERATOR = _GUID("{A95664D2-9614-4F35-A746-DE8DB63617E6}")
 _IID_IAUDIO_CLIENT = _GUID("{1CB9AD4C-DBFA-4C32-B178-C2F568A703B2}")
 _IID_IAUDIO_CAPTURE_CLIENT = _GUID("{C8ADBD64-E71E-48A0-A4DE-185C395CD317}")
 _IID_IAUDIO_RENDER_CLIENT = _GUID("{F294ACFC-3146-4483-A7BF-ADDCA7C260E2}")
+_IID_IAUDIO_ENDPOINT_VOLUME = _GUID("{5CDF2C82-841E-4546-9722-0CF74078229A}")
 _PKEY_DEVICE_FRIENDLY_NAME = _PROPERTYKEY(
     _GUID("{A45C254E-DF1C-4EFD-8020-67D146A850E0}"),
     14,
@@ -206,6 +216,62 @@ def _is_float_wave_format(pwfx: Any) -> bool:
     return False
 
 
+def compute_software_volume_gain(
+    *,
+    has_hardware_volume: bool,
+    is_muted: bool,
+    master_volume_db: float,
+    master_volume_scalar: float,
+) -> float:
+    """Compute linear gain needed to undo Windows software Master Volume attenuation.
+
+    On endpoints without hardware volume (e.g., HDMI / Intel Display Audio), Windows
+    attenuates the digital mix in software *before* WASAPI Loopback taps it. Because
+    the mix stream is 32-bit IEEE float (~144 dB dynamic range), multiplying by the
+    exact inverse gain restores 100% original loudness losslessly even when speakers
+    are set low (e.g., 20%).
+    """
+    if has_hardware_volume or is_muted:
+        return 1.0
+    if not math.isfinite(master_volume_db) or not math.isfinite(master_volume_scalar):
+        return 1.0
+    if master_volume_scalar <= 0.005 or master_volume_db >= -0.05:
+        return 1.0
+    clamped_db = max(master_volume_db, -MAX_SOFTWARE_VOLUME_COMPENSATION_DB)
+    return float(10.0 ** (-clamped_db / 20.0))
+
+
+def _query_device_uses_software_volume(device_ptr: ctypes.c_void_p) -> bool:
+    """Return True if an IMMDevice render endpoint lacks hardware volume support."""
+    ep_vol_ptr = ctypes.c_void_p()
+    try:
+        hr = _vcall(
+            device_ptr,
+            3,
+            ctypes.c_long,
+            ctypes.POINTER(_GUID),
+            wt.DWORD,
+            ctypes.c_void_p,
+            ctypes.POINTER(ctypes.c_void_p),
+        )(ctypes.byref(_IID_IAUDIO_ENDPOINT_VOLUME), CLSCTX_ALL, None, ctypes.byref(ep_vol_ptr))
+        if hr < 0 or not ep_vol_ptr.value:
+            return False
+        hw_mask = wt.DWORD(0)
+        hr_hw = _vcall(
+            ep_vol_ptr,
+            19,
+            ctypes.c_long,
+            ctypes.POINTER(wt.DWORD),
+        )(ctypes.byref(hw_mask))
+        if hr_hw < 0:
+            return False
+        return not bool(hw_mask.value & ENDPOINT_HARDWARE_SUPPORT_VOLUME)
+    except Exception:
+        return False
+    finally:
+        _com_release(ep_vol_ptr)
+
+
 def convert_wasapi_packet_to_s16_stereo(
     raw_bytes: bytes,
     num_frames: int,
@@ -213,6 +279,7 @@ def convert_wasapi_packet_to_s16_stereo(
     bits_per_sample: int,
     is_float: bool,
     is_silent: bool = False,
+    gain: float = 1.0,
 ) -> bytes:
     """Convert raw WASAPI audio packet frames into standard 16-bit signed stereo PCM.
 
@@ -223,27 +290,32 @@ def convert_wasapi_packet_to_s16_stereo(
         bits_per_sample: Bit depth per sample (16 or 32).
         is_float: True if samples are 32-bit IEEE float in [-1.0, 1.0].
         is_silent: True if WASAPI flagged AUDCLNT_BUFFERFLAGS_SILENT.
+        gain: Linear amplitude multiplier applied prior to 16-bit clamping (default 1.0).
 
     Returns:
         Packed little-endian signed 16-bit stereo PCM bytes (`num_frames * 4` bytes).
     """
     if num_frames <= 0:
         return b""
-    if is_silent or not raw_bytes:
+    if is_silent or not raw_bytes or gain == 0.0:
         return bytes(num_frames * 4)
 
     safe_channels = max(1, channels)
+    safe_gain = gain if (math.isfinite(gain) and gain > 0.0) else 1.0
 
     if is_float and bits_per_sample == 32:
         floats = array.array("f")
         floats.frombytes(raw_bytes[: num_frames * safe_channels * 4])
+        scale = 32767.0 * safe_gain
+        hi = 1.0 / safe_gain
+        lo = -hi
         if safe_channels == 2:
             out = array.array(
                 "h",
                 (
                     32767
-                    if v >= 1.0
-                    else (-32768 if v <= -1.0 else (int(v * 32767.0) if v == v else 0))
+                    if v >= hi
+                    else (-32768 if v <= lo else (int(v * scale) if v == v else 0))
                     for v in floats
                 ),
             )
@@ -254,8 +326,8 @@ def convert_wasapi_packet_to_s16_stereo(
             for v in floats:
                 s = (
                     32767
-                    if v >= 1.0
-                    else (-32768 if v <= -1.0 else (int(v * 32767.0) if v == v else 0))
+                    if v >= hi
+                    else (-32768 if v <= lo else (int(v * scale) if v == v else 0))
                 )
                 out_vals.append(s)
                 out_vals.append(s)
@@ -271,50 +343,76 @@ def convert_wasapi_packet_to_s16_stereo(
                     fr += c_mix
                 sl = (
                     32767
-                    if fl >= 1.0
-                    else (-32768 if fl <= -1.0 else (int(fl * 32767.0) if fl == fl else 0))
+                    if fl >= hi
+                    else (-32768 if fl <= lo else (int(fl * scale) if fl == fl else 0))
                 )
                 sr = (
                     32767
-                    if fr >= 1.0
-                    else (-32768 if fr <= -1.0 else (int(fr * 32767.0) if fr == fr else 0))
+                    if fr >= hi
+                    else (-32768 if fr <= lo else (int(fr * scale) if fr == fr else 0))
                 )
                 out_vals.append(sl)
                 out_vals.append(sr)
         return array.array("h", out_vals).tobytes()
 
     if not is_float and bits_per_sample == 16:
-        if safe_channels == 2:
+        if safe_channels == 2 and safe_gain == 1.0:
             return raw_bytes[: num_frames * 4]
         samples = array.array("h")
         samples.frombytes(raw_bytes[: num_frames * safe_channels * 2])
+        if safe_channels == 2:
+            return array.array(
+                "h",
+                (
+                    max(-32768, min(32767, int(s * safe_gain)))
+                    for s in samples
+                ),
+            ).tobytes()
         if safe_channels == 1:
             stereo: list[int] = []
             for s in samples:
-                stereo.append(s)
-                stereo.append(s)
+                v = s if safe_gain == 1.0 else max(-32768, min(32767, int(s * safe_gain)))
+                stereo.append(v)
+                stereo.append(v)
             return array.array("h", stereo).tobytes()
         stereo_multi: list[int] = []
         for i in range(0, len(samples), safe_channels):
-            stereo_multi.append(samples[i])
-            stereo_multi.append(samples[i + 1])
+            sl = samples[i]
+            sr = samples[i + 1]
+            if safe_gain != 1.0:
+                sl = max(-32768, min(32767, int(sl * safe_gain)))
+                sr = max(-32768, min(32767, int(sr * safe_gain)))
+            stereo_multi.append(sl)
+            stereo_multi.append(sr)
         return array.array("h", stereo_multi).tobytes()
 
     if not is_float and bits_per_sample == 32:
         ints = array.array("i")
         ints.frombytes(raw_bytes[: num_frames * safe_channels * 4])
         if safe_channels == 2:
-            return array.array("h", (v >> 16 for v in ints)).tobytes()
+            if safe_gain == 1.0:
+                return array.array("h", (v >> 16 for v in ints)).tobytes()
+            return array.array(
+                "h",
+                (max(-32768, min(32767, int((v >> 16) * safe_gain))) for v in ints),
+            ).tobytes()
         out_i: list[int] = []
         if safe_channels == 1:
             for v in ints:
                 s = v >> 16
+                if safe_gain != 1.0:
+                    s = max(-32768, min(32767, int(s * safe_gain)))
                 out_i.append(s)
                 out_i.append(s)
         else:
             for i in range(0, len(ints), safe_channels):
-                out_i.append(ints[i] >> 16)
-                out_i.append(ints[i + 1] >> 16)
+                sl = ints[i] >> 16
+                sr = ints[i + 1] >> 16
+                if safe_gain != 1.0:
+                    sl = max(-32768, min(32767, int(sl * safe_gain)))
+                    sr = max(-32768, min(32767, int(sr * safe_gain)))
+                out_i.append(sl)
+                out_i.append(sr)
         return array.array("h", out_i).tobytes()
 
     # Fallback: emit silence of exact frame length rather than crashing recording
@@ -388,9 +486,11 @@ def probe_audio_devices() -> AudioDeviceSummary:
 
         has_sys = False
         sys_name: str | None = None
+        sys_sw_vol = False
         if get_default(E_RENDER, E_CONSOLE, ctypes.byref(render_ptr)) >= 0 and render_ptr.value:
             has_sys = True
             sys_name = _read_device_friendly_name(render_ptr) or "Default Output Device"
+            sys_sw_vol = _query_device_uses_software_volume(render_ptr)
 
         has_mic = False
         mic_name: str | None = None
@@ -403,6 +503,7 @@ def probe_audio_devices() -> AudioDeviceSummary:
             system_device_name=sys_name,
             has_microphone=has_mic,
             microphone_device_name=mic_name,
+            system_uses_software_volume=sys_sw_vol,
         )
     except Exception as exc:
         logger.debug("Audio device probe failed: %s", exc)
@@ -419,9 +520,15 @@ def probe_audio_devices() -> AudioDeviceSummary:
 class WasapiAudioStream:
     """Single-endpoint Windows WASAPI capture stream writing synchronized 16-bit stereo WAV."""
 
-    def __init__(self, output_wav: Path, loopback: bool = True) -> None:
+    def __init__(
+        self,
+        output_wav: Path,
+        loopback: bool = True,
+        compensate_software_volume: bool = True,
+    ) -> None:
         self._output_wav = output_wav
         self._loopback = loopback
+        self._compensate_software_volume = compensate_software_volume
 
         self._ready_event = threading.Event()
         self._writing_event = threading.Event()
@@ -433,6 +540,7 @@ class WasapiAudioStream:
         self._sample_rate = 48000
         self._device_name: str | None = None
         self._write_start_monotonic: float | None = None
+        self._software_volume_compensated = False
 
     @property
     def output_wav(self) -> Path:
@@ -449,6 +557,10 @@ class WasapiAudioStream:
     @property
     def device_name(self) -> str | None:
         return self._device_name
+
+    @property
+    def software_volume_compensated(self) -> bool:
+        return self._software_volume_compensated
 
     def start_primed(self, timeout: float = 3.0) -> bool:
         """Open WASAPI endpoint and begin draining packets without writing yet.
@@ -508,6 +620,7 @@ class WasapiAudioStream:
         dev_ptr = ctypes.c_void_p()
         ac_ptr = ctypes.c_void_p()
         cap_ptr = ctypes.c_void_p()
+        ep_vol_ptr = ctypes.c_void_p()
         keepalive_ac_ptr = ctypes.c_void_p()
         keepalive_rc_ptr = ctypes.c_void_p()
         pwfx = ctypes.POINTER(_WAVEFORMATEX)()
@@ -675,6 +788,56 @@ class WasapiAudioStream:
                                     )(buf_frames.value, AUDCLNT_BUFFERFLAGS_SILENT)
                                     _vcall(keepalive_ac_ptr, 10, ctypes.c_long)()
 
+            # Activate IAudioEndpointVolume for loopback devices to detect software-only
+            # Windows Master Volume (e.g., HDMI / Intel Display Audio) and undo it live.
+            get_master_db: Any = None
+            get_master_scalar: Any = None
+            get_mute: Any = None
+            sw_vol_compensation = False
+            self._software_volume_compensated = False
+            if self._loopback and self._compensate_software_volume:
+                with contextlib.suppress(Exception):
+                    hr_ev = _vcall(
+                        dev_ptr,
+                        3,
+                        ctypes.c_long,
+                        ctypes.POINTER(_GUID),
+                        wt.DWORD,
+                        ctypes.c_void_p,
+                        ctypes.POINTER(ctypes.c_void_p),
+                    )(
+                        ctypes.byref(_IID_IAUDIO_ENDPOINT_VOLUME),
+                        CLSCTX_ALL,
+                        None,
+                        ctypes.byref(ep_vol_ptr),
+                    )
+                    if hr_ev >= 0 and ep_vol_ptr.value:
+                        hw_mask = wt.DWORD(0)
+                        hr_hw = _vcall(
+                            ep_vol_ptr,
+                            19,
+                            ctypes.c_long,
+                            ctypes.POINTER(wt.DWORD),
+                        )(ctypes.byref(hw_mask))
+                        has_hw_vol = hr_hw >= 0 and bool(
+                            hw_mask.value & ENDPOINT_HARDWARE_SUPPORT_VOLUME
+                        )
+                        if hr_hw >= 0 and not has_hw_vol:
+                            get_master_db = _vcall(
+                                ep_vol_ptr, 8, ctypes.c_long, ctypes.POINTER(ctypes.c_float)
+                            )
+                            get_master_scalar = _vcall(
+                                ep_vol_ptr, 9, ctypes.c_long, ctypes.POINTER(ctypes.c_float)
+                            )
+                            get_mute = _vcall(
+                                ep_vol_ptr, 15, ctypes.c_long, ctypes.POINTER(wt.BOOL)
+                            )
+                            sw_vol_compensation = True
+                            self._software_volume_compensated = True
+                        else:
+                            _com_release(ep_vol_ptr)
+                            ep_vol_ptr = ctypes.c_void_p()
+
             # Prepare WAV file (16-bit stereo PCM at native device sample rate)
             wav_file = wave.open(str(self._output_wav), "wb")  # noqa: SIM115
             wav_file.setnchannels(2)
@@ -688,14 +851,37 @@ class WasapiAudioStream:
                 self._ready_event.set()
                 return
 
+            vol_db_buf = ctypes.c_float(0.0)
+            vol_scalar_buf = ctypes.c_float(1.0)
+            vol_mute_buf = wt.BOOL(0)
+
+            def _read_current_gain() -> float:
+                if not sw_vol_compensation:
+                    return 1.0
+                if (
+                    get_mute(ctypes.byref(vol_mute_buf)) < 0
+                    or get_master_db(ctypes.byref(vol_db_buf)) < 0
+                    or get_master_scalar(ctypes.byref(vol_scalar_buf)) < 0
+                ):
+                    return 1.0
+                return compute_software_volume_gain(
+                    has_hardware_volume=False,
+                    is_muted=bool(vol_mute_buf.value),
+                    master_volume_db=float(vol_db_buf.value),
+                    master_volume_scalar=float(vol_scalar_buf.value),
+                )
+
+            initial_gain = _read_current_gain()
             logger.info(
-                "WASAPI %s started: %s (%d Hz, %dch, %d-bit %s)",
+                "WASAPI %s started: %s (%d Hz, %dch, %d-bit %s, auto_vol_comp=%s, gain=%.2fx)",
                 "loopback" if self._loopback else "mic",
                 self._device_name or "default",
                 sample_rate,
                 channels,
                 bits,
                 "float" if is_float else "pcm",
+                sw_vol_compensation,
+                initial_gain,
             )
             self._ready_event.set()
 
@@ -728,6 +914,7 @@ class WasapiAudioStream:
 
             while not self._stop_event.is_set():
                 got_any_frames = False
+                current_gain = _read_current_gain()
                 while True:
                     hr_pkt = get_next_pkt(ctypes.byref(pkt_len))
                     if hr_pkt < 0 or pkt_len.value == 0:
@@ -760,6 +947,7 @@ class WasapiAudioStream:
                                 bits,
                                 is_float,
                                 is_silent=is_silent,
+                                gain=current_gain,
                             )
                             wav_file.writeframesraw(pcm)
                             self._frames_written += frames_n
@@ -809,6 +997,7 @@ class WasapiAudioStream:
                     ole32.CoTaskMemFree(pwfx)
             _com_release(keepalive_rc_ptr)
             _com_release(keepalive_ac_ptr)
+            _com_release(ep_vol_ptr)
             _com_release(cap_ptr)
             _com_release(ac_ptr)
             _com_release(dev_ptr)
