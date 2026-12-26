@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
+from igpu_recorder.audio import AudioMode, SegmentAudioRecorder
 from igpu_recorder.exceptions import RecordingProcessError
 from igpu_recorder.ffmpeg import RecordingProfile
 from igpu_recorder.logging import get_logger
@@ -36,6 +37,14 @@ if TYPE_CHECKING:
 logger = get_logger("session")
 
 MIN_VALID_SEGMENT_BYTES = 1024  # Minimum non-empty MP4 threshold
+
+
+class AudioRecorderProtocol(Protocol):
+    """Structural protocol for per-segment synced audio recorders."""
+
+    def start_primed(self) -> int: ...
+    def begin_writing(self) -> None: ...
+    def stop(self) -> tuple[Path, ...]: ...
 
 
 class ProcessControllerProtocol(Protocol):
@@ -67,6 +76,7 @@ class SegmentInfo:
     end_time: float | None = None
     size_bytes: int = 0
     is_valid: bool = False
+    audio_paths: tuple[Path, ...] = ()
 
     @property
     def filename(self) -> str:
@@ -88,6 +98,7 @@ class SessionSnapshot:
     current_segment_index: int
     created_at: float
     is_active: bool
+    audio_mode: AudioMode = AudioMode.NONE
 
 
 def generate_session_id() -> str:
@@ -120,8 +131,10 @@ class RecordingSession:
         display_index: int = 0,
         draw_mouse: bool = True,
         global_quality: int = 23,
+        audio_mode: AudioMode = AudioMode.NONE,
         temp_base_dir: Path | str | None = None,
         process_controller_factory: Callable[[], ProcessControllerProtocol] | None = None,
+        audio_recorder_factory: Callable[[Path, AudioMode], AudioRecorderProtocol] | None = None,
         min_segment_bytes: int = MIN_VALID_SEGMENT_BYTES,
     ) -> None:
         """Initialize session configuration and allocate private temporary directory.
@@ -140,6 +153,7 @@ class RecordingSession:
         self._display_index = display_index
         self._draw_mouse = draw_mouse
         self._global_quality = global_quality
+        self._audio_mode = audio_mode
         self._min_segment_bytes = min_segment_bytes
 
         # Create private temporary session directory
@@ -152,6 +166,8 @@ class RecordingSession:
 
         self._controller_factory = process_controller_factory or ProcessController
         self._controller: ProcessControllerProtocol | None = None
+        self._audio_recorder_factory = audio_recorder_factory or SegmentAudioRecorder
+        self._audio_recorder: AudioRecorderProtocol | None = None
 
         self._state = SessionState.IDLE
         self._lock = threading.Lock()
@@ -176,6 +192,7 @@ class RecordingSession:
             "resolution": self._resolution.value,
             "fps": self._fps.value,
             "backend": self._backend.value,
+            "audio_mode": self._audio_mode.value,
             "output_target": str(self._output_target),
         }
         try:
@@ -227,6 +244,7 @@ class RecordingSession:
                 current_segment_index=self._current_segment_index,
                 created_at=self._created_at,
                 is_active=self._state in (SessionState.RECORDING, SessionState.PAUSED),
+                audio_mode=self._audio_mode,
             )
 
     def _build_profile_for_segment(self, segment_path: Path) -> RecordingProfile:
@@ -239,6 +257,7 @@ class RecordingSession:
             display_index=self._display_index,
             draw_mouse=self._draw_mouse,
             global_quality=self._global_quality,
+            audio_mode=self._audio_mode,
         )
 
     def start(self) -> Path:
@@ -355,6 +374,14 @@ class RecordingSession:
                 finally:
                     self._controller = None
 
+            if self._audio_recorder is not None:
+                try:
+                    self._audio_recorder.stop()
+                except Exception as exc:
+                    logger.warning("Error stopping audio recorder during abort: %s", exc)
+                finally:
+                    self._audio_recorder = None
+
             if self._state not in (SessionState.STOPPED, SessionState.IDLE):
                 self._state = SessionState.FAILED
             logger.warning(
@@ -391,10 +418,33 @@ class RecordingSession:
 
         profile = self._build_profile_for_segment(segment_path)
         controller = self._controller_factory()
+        audio_rec: AudioRecorderProtocol | None = None
+
+        if self._audio_mode != AudioMode.NONE:
+            candidate = self._audio_recorder_factory(segment_path, self._audio_mode)
+            if candidate.start_primed() > 0:
+                audio_rec = candidate
+            else:
+                logger.warning(
+                    "Audio mode '%s' had no available endpoints; recording video only for %s.",
+                    self._audio_mode.value,
+                    segment_name,
+                )
 
         try:
-            controller.start(self._ffmpeg_path, profile)
+            if isinstance(controller, ProcessController) and audio_rec is not None:
+                controller.start(
+                    self._ffmpeg_path,
+                    profile,
+                    on_recording_started=audio_rec.begin_writing,
+                )
+            else:
+                controller.start(self._ffmpeg_path, profile)
+                if audio_rec is not None:
+                    audio_rec.begin_writing()
         except Exception as exc:
+            if audio_rec is not None:
+                audio_rec.stop()
             self._state = SessionState.FAILED
             logger.error(
                 "Failed to start segment %s for session [%s]: %s",
@@ -407,13 +457,15 @@ class RecordingSession:
             ) from exc
 
         self._controller = controller
+        self._audio_recorder = audio_rec
         self._current_segment_start_time = time.time()
         self._state = SessionState.RECORDING
         logger.info(
-            "Session [%s] started segment %d -> %s",
+            "Session [%s] started segment %d -> %s (audio=%s)",
             self._session_id,
             self._current_segment_index,
             segment_path,
+            self._audio_mode.value,
         )
         return segment_path
 
@@ -425,6 +477,7 @@ class RecordingSession:
         segment_name = format_segment_filename(self._current_segment_index)
         segment_path = self._temp_dir / segment_name
         end_time = time.time()
+        recorded_audio: tuple[Path, ...] = ()
 
         try:
             exit_code = self._controller.stop()
@@ -436,6 +489,13 @@ class RecordingSession:
             ) from exc
         finally:
             self._controller = None
+            if self._audio_recorder is not None:
+                try:
+                    recorded_audio = self._audio_recorder.stop()
+                except Exception as exc:
+                    logger.warning("Error finalizing audio for %s: %s", segment_name, exc)
+                finally:
+                    self._audio_recorder = None
 
         # Validate segment file
         if not segment_path.exists():
@@ -461,6 +521,7 @@ class RecordingSession:
             end_time=end_time,
             size_bytes=size_bytes,
             is_valid=True,
+            audio_paths=recorded_audio,
         )
         self._segments.append(info)
         return info

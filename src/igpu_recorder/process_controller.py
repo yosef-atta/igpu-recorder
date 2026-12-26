@@ -23,6 +23,7 @@ from igpu_recorder.ffmpeg import build_recording_args
 from igpu_recorder.logging import get_logger
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from pathlib import Path
 
     from igpu_recorder.ffmpeg import RecordingProfile
@@ -81,6 +82,8 @@ class ProcessController:
 
         self._stderr_lines: list[str] = []
         self._stderr_thread: threading.Thread | None = None
+        self._on_recording_started: Callable[[], None] | None = None
+        self._started_callback_fired = False
 
     @property
     def state(self) -> ProcessState:
@@ -114,12 +117,31 @@ class ProcessController:
                 stderr_tail=stderr_tail,
             )
 
-    def start(self, ffmpeg_path: Path | str, profile: RecordingProfile) -> None:
+    def _fire_started_callback(self) -> None:
+        """Invoke the optional first-frame started callback at most once."""
+        cb: Callable[[], None] | None = None
+        with self._lock:
+            if not self._started_callback_fired and self._on_recording_started is not None:
+                self._started_callback_fired = True
+                cb = self._on_recording_started
+        if cb is not None:
+            try:
+                cb()
+            except Exception as exc:
+                logger.warning("on_recording_started callback error: %s", exc)
+
+    def start(
+        self,
+        ffmpeg_path: Path | str,
+        profile: RecordingProfile,
+        on_recording_started: Callable[[], None] | None = None,
+    ) -> None:
         """Start the recording subprocess.
 
         Args:
             ffmpeg_path: Path to FFmpeg executable.
             profile: Recording configuration profile.
+            on_recording_started: Optional callback fired on first encoded video frame.
 
         Raises:
             RecordingProcessError: If a process is already running or if startup fails.
@@ -133,6 +155,8 @@ class ProcessController:
             self._expected_stop = False
             self._exit_code = None
             self._stderr_lines = []
+            self._on_recording_started = on_recording_started
+            self._started_callback_fired = False
 
             cmd = build_recording_args(ffmpeg_path, profile)
             logger.info("Starting recorder process with command: %s", cmd)
@@ -190,6 +214,9 @@ class ProcessController:
             self._state = ProcessState.RUNNING
             pid_str = self._process.pid if self._process else None
             logger.info("Recorder process started successfully (PID: %s).", pid_str)
+
+        # Fallback: ensure callback fires once FFmpeg is verified running even if stderr buffered
+        self._fire_started_callback()
 
     def stop(self) -> int:
         """Gracefully stop the recording process, with fallback to terminate/kill.
@@ -297,6 +324,10 @@ class ProcessController:
                         self._stderr_lines.append(line)
                         if len(self._stderr_lines) > self._stderr_buffer_lines * 2:
                             self._stderr_lines = self._stderr_lines[-self._stderr_buffer_lines :]
+                    if not self._started_callback_fired and (
+                        "frame=" in line or "Press [q] to stop" in line
+                    ):
+                        self._fire_started_callback()
         except (OSError, ValueError):
             pass
         finally:

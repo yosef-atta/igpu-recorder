@@ -286,6 +286,33 @@ class FinalizationResult:
     codec: str
     num_segments: int
     size_bytes: int
+    has_audio: bool = False
+
+
+def resolve_segment_audio_paths(segment: SegmentInfo) -> list[Path]:
+    """Return existing valid sidecar WAV paths recorded alongside `segment`."""
+    candidates: list[Path] = []
+    if segment.audio_paths:
+        candidates.extend(segment.audio_paths)
+    else:
+        # Auto-discover sidecars on disk (also makes crash recovery recover audio automatically!)
+        stem = segment.path.stem
+        parent = segment.path.parent
+        for suffix in ("_sys.wav", "_mic.wav"):
+            p = parent / f"{stem}{suffix}"
+            if p.exists():
+                candidates.append(p)
+
+    valid: list[Path] = []
+    seen: set[Path] = set()
+    for path in candidates:
+        resolved = path.resolve()
+        if resolved in seen:
+            continue
+        if resolved.exists() and resolved.stat().st_size > 44:
+            seen.add(resolved)
+            valid.append(resolved)
+    return valid
 
 
 class Finalizer:
@@ -346,32 +373,51 @@ class Finalizer:
         )
 
         try:
-            # 2. Perform stream-copy assembly
+            # 2. Discover any sidecar WAV audio tracks across segments
+            per_segment_audio = [resolve_segment_audio_paths(seg) for seg in segments]
+            has_any_audio = any(len(tracks) > 0 for tracks in per_segment_audio)
+
+            # 3. Perform lossless video stream-copy assembly (+ AAC mux if audio present)
             if len(segments) == 1:
-                # Single segment optimization: stream copy / remux directly with faststart
                 single_segment_path = segments[0].path
                 if not single_segment_path.exists():
                     raise FinalizationError(
                         f"Single source segment missing: {single_segment_path}"
                     )
 
-                self._remux_single_segment(
-                    input_path=single_segment_path,
-                    output_path=safe_output_path,
-                    apply_faststart=apply_faststart,
-                )
+                if has_any_audio:
+                    self._remux_single_segment_with_audio(
+                        input_path=single_segment_path,
+                        audio_paths=per_segment_audio[0],
+                        output_path=safe_output_path,
+                        apply_faststart=apply_faststart,
+                    )
+                else:
+                    self._remux_single_segment(
+                        input_path=single_segment_path,
+                        output_path=safe_output_path,
+                        apply_faststart=apply_faststart,
+                    )
             else:
-                # Multi-segment concat using concat demuxer
                 manifest_path = temp_dir / "concat_list.txt"
                 write_concat_manifest(segments, manifest_path)
 
-                self._concat_segments(
-                    manifest_path=manifest_path,
-                    output_path=safe_output_path,
-                    apply_faststart=apply_faststart,
-                )
+                if has_any_audio:
+                    self._concat_segments_with_audio(
+                        manifest_path=manifest_path,
+                        segments=segments,
+                        per_segment_audio=per_segment_audio,
+                        output_path=safe_output_path,
+                        apply_faststart=apply_faststart,
+                    )
+                else:
+                    self._concat_segments(
+                        manifest_path=manifest_path,
+                        output_path=safe_output_path,
+                        apply_faststart=apply_faststart,
+                    )
 
-            # 3. Validate generated output file using ffprobe
+            # 4. Validate generated output file using ffprobe
             meta = self.validate_output(
                 output_path=safe_output_path,
                 expected_resolution=snapshot.resolution,
@@ -379,7 +425,7 @@ class Finalizer:
                 expected_codec="h264",
             )
 
-            # 4. Clean up temporary session directory only after successful validation
+            # 5. Clean up temporary session directory only after successful validation
             session.cleanup_temp_dir(force=True)
 
             result = FinalizationResult(
@@ -390,6 +436,7 @@ class Finalizer:
                 codec=meta.codec_name,
                 num_segments=len(segments),
                 size_bytes=safe_output_path.stat().st_size,
+                has_audio=has_any_audio,
             )
             logger.info(
                 "Successfully finalized session [%s] to %s",
@@ -473,6 +520,151 @@ class Finalizer:
             err = res.stderr.strip()
             raise FinalizationError(
                 f"FFmpeg concat failed (exit code {res.returncode}): {err}"
+            )
+
+    def _remux_single_segment_with_audio(
+        self,
+        input_path: Path,
+        audio_paths: list[Path],
+        output_path: Path,
+        apply_faststart: bool = True,
+    ) -> None:
+        """Mux single video segment (-c:v copy) with 1 or 2 synced WAV tracks encoded to AAC."""
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd: list[str] = [
+            str(self._ffmpeg_path),
+            "-hide_banner",
+            "-y",
+            "-i",
+            str(input_path.resolve()),
+        ]
+        for ap in audio_paths:
+            cmd.extend(["-i", str(ap.resolve())])
+
+        if len(audio_paths) == 1:
+            cmd.extend(["-map", "0:v:0", "-map", "1:a:0"])
+        else:
+            inputs_lbl = "".join(f"[{idx}:a]" for idx in range(1, len(audio_paths) + 1))
+            filter_str = (
+                f"{inputs_lbl}amix=inputs={len(audio_paths)}:duration=longest:"
+                "dropout_transition=0:normalize=0[aout]"
+            )
+            cmd.extend(["-filter_complex", filter_str, "-map", "0:v:0", "-map", "[aout]"])
+
+        cmd.extend(
+            [
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-shortest",
+            ]
+        )
+        if apply_faststart:
+            cmd.extend(["-movflags", "+faststart"])
+        cmd.append(str(output_path.resolve()))
+
+        res = self._runner(cmd)
+        if res.returncode != 0:
+            err = res.stderr.strip()
+            raise FinalizationError(
+                f"FFmpeg single-segment audio mux failed (exit code {res.returncode}): {err}"
+            )
+
+    def _concat_segments_with_audio(
+        self,
+        manifest_path: Path,
+        segments: Sequence[SegmentInfo],
+        per_segment_audio: list[list[Path]],
+        output_path: Path,
+        apply_faststart: bool = True,
+    ) -> None:
+        """Concatenate multi-segment video (-c:v copy) with duration-locked per-segment audio."""
+        output_path.parent.mkdir(parents=True, exist_ok=True)
+        cmd: list[str] = [
+            str(self._ffmpeg_path),
+            "-hide_banner",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(manifest_path.resolve()),
+        ]
+
+        filter_parts: list[str] = []
+        input_idx = 1
+        seg_audio_labels: list[str] = []
+
+        for seg_idx, (seg, tracks) in enumerate(zip(segments, per_segment_audio, strict=True)):
+            seg_meta = probe_video_file(self._ffprobe_path, seg.path, runner=self._runner)
+            seg_dur = max(0.05, seg_meta.duration)
+            lbl = f"[sa{seg_idx}]"
+            seg_audio_labels.append(lbl)
+
+            if not tracks:
+                filter_parts.append(f"anullsrc=r=48000:cl=stereo:d={seg_dur:.6f}{lbl}")
+            elif len(tracks) == 1:
+                cmd.extend(["-i", str(tracks[0].resolve())])
+                filter_parts.append(
+                    f"[{input_idx}:a]aresample=48000,aformat=sample_rates=48000:"
+                    f"channel_layouts=stereo,apad,atrim=0:{seg_dur:.6f},asetpts=PTS-STARTPTS{lbl}"
+                )
+                input_idx += 1
+            else:
+                mix_lbls: list[str] = []
+                for tr in tracks:
+                    cmd.extend(["-i", str(tr.resolve())])
+                    mix_lbls.append(f"[{input_idx}:a]")
+                    input_idx += 1
+                joined = "".join(mix_lbls)
+                filter_parts.append(
+                    f"{joined}amix=inputs={len(tracks)}:duration=longest:"
+                    "dropout_transition=0:normalize=0,aresample=48000,"
+                    f"aformat=sample_rates=48000:channel_layouts=stereo,apad,"
+                    f"atrim=0:{seg_dur:.6f},asetpts=PTS-STARTPTS{lbl}"
+                )
+
+        concat_inputs = "".join(seg_audio_labels)
+        filter_parts.append(f"{concat_inputs}concat=n={len(segments)}:v=0:a=1[aout]")
+
+        cmd.extend(
+            [
+                "-filter_complex",
+                ";".join(filter_parts),
+                "-map",
+                "0:v:0",
+                "-map",
+                "[aout]",
+                "-c:v",
+                "copy",
+                "-c:a",
+                "aac",
+                "-b:a",
+                "192k",
+                "-ar",
+                "48000",
+                "-ac",
+                "2",
+                "-shortest",
+            ]
+        )
+        if apply_faststart:
+            cmd.extend(["-movflags", "+faststart"])
+        cmd.append(str(output_path.resolve()))
+
+        res = self._runner(cmd)
+        if res.returncode != 0:
+            err = res.stderr.strip()
+            raise FinalizationError(
+                f"FFmpeg multi-segment audio concat failed (exit code {res.returncode}): {err}"
             )
 
     def validate_output(

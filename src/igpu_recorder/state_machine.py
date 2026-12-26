@@ -15,6 +15,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from igpu_recorder.audio import AudioMode
 from igpu_recorder.exceptions import (
     FinalizationError,
     InvalidConfigurationError,
@@ -54,6 +55,7 @@ class SettingsState:
     display_index: int = 0
     draw_mouse: bool = True
     global_quality: int = 23
+    audio_mode: AudioMode = AudioMode.SYSTEM
 
 
 @dataclass(frozen=True)
@@ -191,6 +193,7 @@ class ApplicationStateMachine:
         display_index: int | None = None,
         draw_mouse: bool | None = None,
         global_quality: int | None = None,
+        audio_mode: AudioMode | None = None,
     ) -> SettingsState:
         """Update configurable settings. Rejected if not in IDLE state."""
         with self._lock:
@@ -208,6 +211,7 @@ class ApplicationStateMachine:
             new_qual = (
                 global_quality if global_quality is not None else self._settings.global_quality
             )
+            new_audio = audio_mode if audio_mode is not None else self._settings.audio_mode
 
             self._settings = SettingsState(
                 resolution=new_res,
@@ -216,6 +220,7 @@ class ApplicationStateMachine:
                 display_index=new_disp,
                 draw_mouse=new_mouse,
                 global_quality=new_qual,
+                audio_mode=new_audio,
             )
             logger.info("Updated settings: %s", self._settings)
             self._notify_listeners()
@@ -326,6 +331,7 @@ class ApplicationStateMachine:
                     display_index=self._settings.display_index,
                     draw_mouse=self._settings.draw_mouse,
                     global_quality=self._settings.global_quality,
+                    audio_mode=self._settings.audio_mode,
                 )
 
                 first_segment_path = session.start()

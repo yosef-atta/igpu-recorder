@@ -13,6 +13,7 @@ import subprocess
 from dataclasses import dataclass
 from pathlib import Path
 
+from igpu_recorder.audio import AudioMode
 from igpu_recorder.exceptions import HardwareProbeError
 from igpu_recorder.logging import get_logger
 
@@ -80,6 +81,7 @@ class RecordingProfile:
     display_index: int = 0
     draw_mouse: bool = True
     global_quality: int = 23
+    audio_mode: AudioMode = AudioMode.NONE
 
     def __post_init__(self) -> None:
         """Validate profile parameters."""
@@ -91,6 +93,8 @@ class RecordingProfile:
             raise TypeError(f"Invalid backend: {self.backend}")
         if not isinstance(self.output_path, Path):
             raise TypeError(f"Invalid output path: {self.output_path}")
+        if not isinstance(self.audio_mode, AudioMode):
+            raise TypeError(f"Invalid audio mode: {self.audio_mode}")
 
 
 @dataclass(frozen=True)

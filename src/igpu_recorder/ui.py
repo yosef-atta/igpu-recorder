@@ -23,6 +23,7 @@ from pathlib import Path
 from tkinter import filedialog, ttk
 from typing import TYPE_CHECKING
 
+from igpu_recorder.audio import AudioMode, probe_audio_devices
 from igpu_recorder.ffmpeg import FrameRate, Resolution
 from igpu_recorder.logging import get_logger
 from igpu_recorder.preview import PreviewController, PreviewFrame, PreviewMode
@@ -115,8 +116,8 @@ class MainWindow:
     def _setup_window(self) -> None:
         """Configure root window properties and styling."""
         self._root.title("iGPU Recorder")
-        self._root.geometry("520x620")
-        self._root.minsize(480, 580)
+        self._root.geometry("520x670")
+        self._root.minsize(480, 630)
 
         # Style configuration
         style = ttk.Style(self._root)
@@ -212,6 +213,41 @@ class MainWindow:
             command=self._on_fps_changed,
         )
         self._fps_60_radio.pack(side=tk.LEFT)
+
+        # Audio Selector (Windows WASAPI Desktop Audio / Microphone / Both / Off)
+        audio_frame = ttk.Frame(settings_group)
+        audio_frame.pack(fill=tk.X, pady=3)
+        ttk.Label(audio_frame, text="Audio:", width=14, anchor=tk.W).pack(side=tk.LEFT)
+
+        self._audio_modes: list[AudioMode] = [
+            AudioMode.SYSTEM,
+            AudioMode.MICROPHONE,
+            AudioMode.SYSTEM_AND_MIC,
+            AudioMode.NONE,
+        ]
+        self._audio_label_to_mode: dict[str, AudioMode] = {m.label: m for m in self._audio_modes}
+        self._audio_var = tk.StringVar(value=self._state_machine.settings.audio_mode.label)
+        self._audio_combo = ttk.Combobox(
+            audio_frame,
+            textvariable=self._audio_var,
+            values=[m.label for m in self._audio_modes],
+            state="readonly",
+            width=22,
+        )
+        self._audio_combo.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self._audio_combo.bind("<<ComboboxSelected>>", self._on_audio_mode_changed)
+
+        # Detected Windows WASAPI device hint line
+        audio_info = probe_audio_devices()
+        sys_txt = audio_info.system_device_name or "Not found"
+        mic_txt = audio_info.microphone_device_name or "None"
+        self._audio_device_label = ttk.Label(
+            settings_group,
+            text=f"WASAPI Output: {sys_txt} | Mic: {mic_txt}",
+            foreground="#666666",
+            font=("Segoe UI", 8),
+        )
+        self._audio_device_label.pack(fill=tk.X, padx=(102, 0), pady=(0, 3))
 
         # Output Folder Selector
         folder_frame = ttk.Frame(settings_group)
@@ -314,6 +350,7 @@ class MainWindow:
         self._res_1080_radio.config(state=settings_state)
         self._fps_30_radio.config(state=settings_state)
         self._fps_60_radio.config(state=settings_state)
+        self._audio_combo.config(state=tk.DISABLED if controls.settings_locked else "readonly")
         self._output_entry.config(state=settings_state)
         self._browse_button.config(state=settings_state)
 
@@ -321,7 +358,10 @@ class MainWindow:
         status_text = controls.status_text
         if state == ApplicationState.IDLE and self._state_machine.last_finalization_result:
             res = self._state_machine.last_finalization_result
-            status_text = f"Ready — Saved {res.output_path.name} ({res.duration:.1f}s)"
+            audio_tag = " · Audio" if res.has_audio else ""
+            status_text = (
+                f"Ready — Saved {res.output_path.name} ({res.duration:.1f}s{audio_tag})"
+            )
 
         self._status_label.config(text=status_text)
 
@@ -362,6 +402,15 @@ class MainWindow:
             self._state_machine.update_settings(fps=fps)
         except Exception as exc:
             logger.warning("Failed to update FPS: %s", exc)
+
+    def _on_audio_mode_changed(self, _event: tk.Event | None = None) -> None:
+        """Handle audio source combobox change."""
+        label = self._audio_var.get()
+        mode = self._audio_label_to_mode.get(label, AudioMode.SYSTEM)
+        try:
+            self._state_machine.update_settings(audio_mode=mode)
+        except Exception as exc:
+            logger.warning("Failed to update audio mode: %s", exc)
 
     def _on_browse_output_dir(self) -> None:
         """Open native directory chooser dialog to select output directory."""
