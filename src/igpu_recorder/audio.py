@@ -138,6 +138,9 @@ class _PROPVARIANT(ctypes.Structure):
 
 
 class _WAVEFORMATEX(ctypes.Structure):
+    # Windows mmreg.h defines WAVEFORMATEX with #pragma pack(1) -> strictly 18 bytes!
+    # Without _pack_ = 1, ctypes pads it to 20 bytes and corrupts WAVEFORMATEXTENSIBLE.SubFormat.
+    _pack_ = 1
     _fields_ = [
         ("wFormatTag", wt.WORD),
         ("nChannels", wt.WORD),
@@ -150,6 +153,8 @@ class _WAVEFORMATEX(ctypes.Structure):
 
 
 class _WAVEFORMATEXTENSIBLE(ctypes.Structure):
+    # Strictly 40 bytes in Windows mmreg.h (#pragma pack(1))
+    _pack_ = 1
     _fields_ = [
         ("Format", _WAVEFORMATEX),
         ("wValidBitsPerSample", wt.WORD),
@@ -236,7 +241,9 @@ def convert_wasapi_packet_to_s16_stereo(
             out = array.array(
                 "h",
                 (
-                    32767 if v >= 1.0 else (-32768 if v <= -1.0 else int(v * 32767.0))
+                    32767
+                    if v >= 1.0
+                    else (-32768 if v <= -1.0 else (int(v * 32767.0) if v == v else 0))
                     for v in floats
                 ),
             )
@@ -245,7 +252,11 @@ def convert_wasapi_packet_to_s16_stereo(
         out_vals: list[int] = []
         if safe_channels == 1:
             for v in floats:
-                s = 32767 if v >= 1.0 else (-32768 if v <= -1.0 else int(v * 32767.0))
+                s = (
+                    32767
+                    if v >= 1.0
+                    else (-32768 if v <= -1.0 else (int(v * 32767.0) if v == v else 0))
+                )
                 out_vals.append(s)
                 out_vals.append(s)
         else:
@@ -258,8 +269,16 @@ def convert_wasapi_packet_to_s16_stereo(
                     c_mix = floats[i + 2] * 0.5
                     fl += c_mix
                     fr += c_mix
-                sl = 32767 if fl >= 1.0 else (-32768 if fl <= -1.0 else int(fl * 32767.0))
-                sr = 32767 if fr >= 1.0 else (-32768 if fr <= -1.0 else int(fr * 32767.0))
+                sl = (
+                    32767
+                    if fl >= 1.0
+                    else (-32768 if fl <= -1.0 else (int(fl * 32767.0) if fl == fl else 0))
+                )
+                sr = (
+                    32767
+                    if fr >= 1.0
+                    else (-32768 if fr <= -1.0 else (int(fr * 32767.0) if fr == fr else 0))
+                )
                 out_vals.append(sl)
                 out_vals.append(sr)
         return array.array("h", out_vals).tobytes()

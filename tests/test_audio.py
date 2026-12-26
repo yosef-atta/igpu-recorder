@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import array
+import ctypes
 import json
 import math
 import subprocess
@@ -14,8 +15,11 @@ from typing import TYPE_CHECKING
 import pytest
 
 from igpu_recorder.audio import (
+    _WAVEFORMATEX,
+    _WAVEFORMATEXTENSIBLE,
     AudioMode,
     SegmentAudioRecorder,
+    _is_float_wave_format,
     convert_wasapi_packet_to_s16_stereo,
     probe_audio_devices,
 )
@@ -121,6 +125,20 @@ class TestPcmConversion:
             raw, 2, channels=2, bits_per_sample=16, is_float=False
         )
         assert pcm == raw
+
+    def test_waveformat_struct_packing_matches_windows_mmreg_abi(self) -> None:
+        # Windows mmreg.h uses #pragma pack(1): WAVEFORMATEX=18 bytes, WAVEFORMATEXTENSIBLE=40 bytes
+        assert ctypes.sizeof(_WAVEFORMATEX) == 18
+        assert ctypes.sizeof(_WAVEFORMATEXTENSIBLE) == 40
+
+        # Real 40-byte Windows 48kHz stereo 32-bit IEEE float WAVEFORMATEXTENSIBLE dump
+        real_win_bytes = bytes.fromhex(
+            "feff020080bb000000dc0500080020001600200003000000"
+            "0300000000001000800000aa00389b71"
+        )
+        buf = ctypes.create_string_buffer(real_win_bytes, 40)
+        pwfx = ctypes.cast(buf, ctypes.POINTER(_WAVEFORMATEX))
+        assert _is_float_wave_format(pwfx) is True
 
 
 class TestFinalizerWithAudio:
